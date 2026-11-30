@@ -241,6 +241,12 @@ struct Writer {
         values.Append(format.U64(value))
         self.send(event, values)
     }
+
+    // Logs an event with up to three numbers, written in decimal; any
+    // after the third are dropped.
+    fn LogValues(self, event String, values texts.List) bool {
+        self.send(event, values)
+    }
 }
 
 // Opens the writer of a component with the dictionary and the socket of

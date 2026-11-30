@@ -1,6 +1,9 @@
 package sealedlog
 
+import linux
 import std.bytes
+import std.env
+import std.fs
 import std.text
 import texts
 
@@ -89,4 +92,46 @@ test "a writer without a collector drops its records" {
     expect(!writer.Known())
     expect(!writer.Log("start"))
     expect(!writer.LogValue("battery-critical", 3))
+}
+
+test "a writer sends several numbers with one event, three at most" {
+    var base = "/tmp"
+    const configured = env.Get("TMPDIR") else {
+        panic("cannot read the environment")
+    }
+    match configured {
+        None: {}
+        Some(path): {
+            base = text.Copy(path)
+        }
+    }
+    const dir = fs.CreateTempDirectory(base, "sealed-") else {
+        panic("cannot create a directory")
+    }
+    const written = fs.WriteTextAtomic(dir + "/components", dictionary(), 4096)
+    match written {
+        Ok: {}
+        Err(error): panic("cannot write the dictionary")
+    }
+    const collector = linux.BindLocal(dir + "/socket") else {
+        panic("cannot bind the collector")
+    }
+    const writer = OpenAt("logind", dir + "/components", dir + "/socket")
+    expect(writer.Known())
+    var values = texts.NewList()
+    values.Append("1000")
+    values.Append("2")
+    expect(writer.LogValues("login", values))
+    const first = linux.ReadSome(collector, 64) else {
+        panic("nothing arrived")
+    }
+    expect(hex(first) == "09200200e80702")
+    values.Append("3")
+    values.Append("4")
+    expect(writer.LogValues("login", values))
+    const second = linux.ReadSome(collector, 64) else {
+        panic("nothing arrived")
+    }
+    expect(hex(second) == "09200300e8070203")
+    linux.CloseDescriptor(collector)
 }
