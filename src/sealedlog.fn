@@ -1,0 +1,266 @@
+package sealedlog
+
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.parse
+import std.text
+import texts
+
+// Returns where the dictionary of components is installed.
+fn DefaultDictionary() String {
+    "/usr/share/sealedlog/components"
+}
+
+// Returns the socket the collector of the sealed log listens on.
+fn DefaultSocket() String {
+    "/run/sealedlog/socket"
+}
+
+// Returns the events every component may log, by code: the name at a
+// position is the event of that code.
+fn sharedNames() texts.List {
+    texts.Split(",start,ready,stop,fail,crash,restart,timeout,denied,warn", 44)
+}
+
+// Returns the events of a family, the first one with the code 32.
+fn familyNames(family String) texts.List {
+    if family == "loader" {
+        return texts.Fields(
+            "boot-start slot-chosen trial signature-bad rollback-refused " +
+            "slot-missing chainload chainload-fail fallback halted recovery " +
+            "chooser measured unlock-armed"
+        )
+    }
+    if family == "kernel" {
+        return texts.Fields(
+            "stage root-mounted init-started init-exit panic oops watchdog " +
+            "suspend resume thermal tpm-launch driver-fail"
+        )
+    }
+    if family == "init" {
+        return texts.Fields("target unit-fail unit-restart shutdown")
+    }
+    if family == "ota" {
+        return texts.Fields(
+            "staged promoted rollback healthy download-fail verify-fail " +
+            "reboot live-applied live-rollback"
+        )
+    }
+    if family == "session" {
+        return texts.Fields(
+            "login login-fail logout lock app-crash first-frame disk-error " +
+            "battery-critical"
+        )
+    }
+    if family == "boot" return texts.Fields("diagnosis data-check data-repair")
+    texts.NewList()
+}
+
+// Returns the components every dictionary has, each as `number name
+// family`.
+fn builtin() texts.List {
+    texts.Split(
+        "1 loader loader,2 kernel-linux kernel,3 kernel-early kernel," +
+        "5 atom-init boot,6 atomd ota,7 updated ota,21 sealedlogd -",
+        44
+    )
+}
+
+// A component of the system, as the dictionary knows it.
+struct Component {
+    // Holds the number records carry for the component; 0 when the
+    // dictionary does not know it.
+    Number u64
+    // Names the family its own events come from.
+    Family String
+}
+
+fn knownFamily(family String) bool {
+    const families = texts.Fields("- loader kernel init ota session boot")
+    families.Contains(family)
+}
+
+fn componentIn(lines texts.List, name String) Component {
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        index += 1
+        if fields.Len() < 3 || fields.At(1) != name continue
+        const number = parse.U64(fields.At(0)) else {
+            continue
+        }
+        return Component { Number = number Family = fields.At(2) }
+    }
+    Component { Number = 0 Family = "" }
+}
+
+// Finds a component by name in the text of a dictionary, whose lines
+// read `NUMBER NAME FAMILY [user]`. The components every system has are
+// known without one. A dictionary is read up to its first line that is
+// not well formed.
+fn Find(dictionary String, name String) Component {
+    const fixed = componentIn(builtin(), name)
+    if fixed.Number != 0 return fixed
+    var read = texts.NewList()
+    const lines = texts.Split(dictionary, 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        const fields = texts.Fields(line)
+        if fields.Len() == 0 || text.StartsWith(fields.At(0), "#") continue
+        const shaped = fields.Len() == 3 ||
+            (fields.Len() == 4 && fields.At(3) == "user")
+        const number = parse.U64(fields.At(0)) else {
+            break
+        }
+        const numbered = number > 0 && number < 256
+        if !shaped || !numbered || !knownFamily(fields.At(2)) break
+        read.Append($line)
+    }
+    componentIn(read, name)
+}
+
+// Returns the code of an event of a component, or 0 when it has no
+// such event.
+fn CodeOf(component Component, event String) u64 {
+    if event == "" return 0
+    const shared = sharedNames().Find(event)
+    if shared > 0 {
+        const code = u64.From(shared) else {
+            return 0
+        }
+        return code
+    }
+    const local = familyNames(component.Family).Find(event)
+    if local < 0 return 0
+    const code = u64.From(local) else {
+        return 0
+    }
+    32 + code
+}
+
+fn putVarint(&out bytes.Builder, value u64) bool {
+    var rest = value
+    while rest >= 128 {
+        out.WriteByte(128 + rest % 128) else {
+            return false
+        }
+        rest = rest / 128
+    }
+    out.WriteByte(rest) else {
+        return false
+    }
+    true
+}
+
+// Writes one record: the component, the code, how many values follow,
+// the time since the record before (always 0 from a writer), and the
+// values.
+fn Encode(
+    component u64,
+    code u64,
+    values texts.List
+) Option<own bytes.Bytes> {
+    const opened = bytes.NewBuilder(64) else {
+        return .None
+    }
+    var out = opened
+    var count = values.Len()
+    if count > 3 {
+        count = 3
+    }
+    const counted = u64.From(count) else {
+        return .None
+    }
+    out.WriteByte(component) else {
+        return .None
+    }
+    out.WriteByte(code) else {
+        return .None
+    }
+    out.WriteByte(counted) else {
+        return .None
+    }
+    if !putVarint(&out, 0) return .None
+    var index = 0
+    while index < count {
+        const value = parse.U64(values.At(index)) else {
+            return .None
+        }
+        index += 1
+        if !putVarint(&out, value) return .None
+    }
+    const done = out.Finish() else {
+        return .None
+    }
+    .Some(done)
+}
+
+// Writes the events of one component into the sealed log of the
+// machine. A machine without a sealed log takes them and drops them.
+struct Writer {
+    component Component
+    socket String
+
+    // Reports whether the dictionary knows the component.
+    fn Known(self) bool {
+        self.component.Number != 0
+    }
+
+    fn send(self, event String, values texts.List) bool {
+        const code = CodeOf(self.component, event)
+        if !self.Known() || code == 0 return false
+        const record = Encode(self.component.Number, code, values)
+        match record {
+            None: false
+            Some(data): {
+                const opened = linux.LocalDatagramTo(self.socket) else {
+                    return false
+                }
+                const sent = opened.Send(data)
+                match sent {
+                    Ok: true
+                    Err(error): false
+                }
+            }
+        }
+    }
+
+    // Logs an event, such as `start` or `ready`. It reports whether the
+    // record left; nothing else can be done when it did not.
+    fn Log(self, event String) bool {
+        self.send(event, texts.NewList())
+    }
+
+    // Logs an event with one number that tells more about it.
+    fn LogValue(self, event String, value u64) bool {
+        var values = texts.NewList()
+        values.Append(format.U64(value))
+        self.send(event, values)
+    }
+}
+
+// Opens the writer of a component with the dictionary and the socket of
+// the system.
+fn Open(component String) Writer {
+    OpenAt(component, DefaultDictionary(), DefaultSocket())
+}
+
+// Opens the writer of a component with a dictionary file and a socket.
+fn OpenAt(component String, dictionary String, socket String) Writer {
+    var content = ""
+    const read = fs.ReadTextSync(dictionary, 1048576)
+    match read {
+        Ok(found): {
+            content = text.Copy(found)
+        }
+        Err(error): {}
+    }
+    Writer {
+        component = Find(content, component)
+        socket = text.Copy(socket)
+    }
+}

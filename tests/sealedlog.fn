@@ -1,0 +1,92 @@
+package sealedlog
+
+import std.bytes
+import std.text
+import texts
+
+fn dictionary() String {
+    "# components\n4 sinit init\n9 logind session\n15 powerd session\n" +
+        "14 devd -\n17 torchio - user\n8 six-bridge ota\n"
+}
+
+fn hex(data bytes.Bytes) String {
+    const digits = "0123456789abcdef"
+    const size = data.Len() else {
+        return "?"
+    }
+    var out = ""
+    var index u64 = 0
+    while index < size {
+        const value = data.At(index) else {
+            return "?"
+        }
+        out += texts.Slice(digits, value / 16, value / 16 + 1)
+        out += texts.Slice(digits, value % 16, value % 16 + 1)
+        index += 1
+    }
+    out
+}
+
+// Returns the record an event of a component makes, as hexadecimal
+// digits, or why there is none.
+fn record(component String, event String, value String) String {
+    const found = Find(dictionary(), component)
+    if found.Number == 0 return "unknown component"
+    const code = CodeOf(found, event)
+    if code == 0 return "unknown event"
+    var values = texts.NewList()
+    if value != "" {
+        values.Append(text.Copy(value))
+    }
+    const encoded = Encode(found.Number, code, values)
+    match encoded {
+        None: "not encoded"
+        Some(data): hex(data)
+    }
+}
+
+test "records are written as the collector reads them" {
+    expect(record("powerd", "start", "") == "0f010000")
+    expect(record("powerd", "ready", "") == "0f020000")
+    expect(record("powerd", "battery-critical", "2") == "0f27010002")
+    expect(record("powerd", "battery-critical", "300") == "0f270100ac02")
+    expect(
+        record("powerd", "warn", "18446744073709551615") ==
+        "0f090100ffffffffffffffffff01"
+    )
+    expect(record("logind", "login", "1000") == "09200100e807")
+    expect(record("logind", "login-fail", "") == "09210000")
+    expect(record("devd", "start", "") == "0e010000")
+    expect(record("sinit", "unit-fail", "128") == "042101008001")
+    expect(record("six-bridge", "live-rollback", "16384") == "08280100808001")
+    expect(record("torchio", "stop", "") == "11030000")
+}
+
+test "the components every system has need no dictionary" {
+    expect(record("atomd", "promoted", "383") == "06210100ff02")
+    expect(record("loader", "unlock-armed", "") == "012d0000")
+    expect(record("kernel-linux", "driver-fail", "") == "022b0000")
+    expect(record("atom-init", "data-repair", "") == "05220000")
+    expect(record("sealedlogd", "ready", "") == "15020000")
+    expect(Find("", "updated").Number == 7)
+}
+
+test "what the dictionary does not know is refused" {
+    expect(record("unknown", "start", "") == "unknown component")
+    expect(record("powerd", "nope", "") == "unknown event")
+    expect(record("powerd", "staged", "") == "unknown event")
+    expect(record("devd", "login", "") == "unknown event")
+    expect(record("powerd", "", "") == "unknown event")
+    const broken = "9 logind session\nbroken line\n15 powerd session\n"
+    expect(Find(broken, "powerd").Number == 0)
+    expect(Find("9 logind session\n0 zero -\n", "zero").Number == 0)
+    expect(Find("9 logind nowhere\n", "logind").Number == 0)
+}
+
+test "a writer without a collector drops its records" {
+    const nowhere = "/nonexistent/socket"
+    const writer = OpenAt("powerd", "/nonexistent/components", nowhere)
+    expect(!writer.Known())
+    expect(!writer.Log("start"))
+    expect(!writer.LogValue("battery-critical", 3))
+}
