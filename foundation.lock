@@ -1,7 +1,8 @@
 format foundation.lock/v1
-root sealedlog 0.1.1
+root sealedlog 0.1.2
 target linux
-package linux 0.1.20 sha256:f3b523cb89d7cfa29f70f626dd79d50830c8d8a872ba137957da7243cad3d8d4 registry foundation
-package texts 0.1.2 sha256:0a6bb89eceb8f0f68af666a9caba70266777d3f7d764fb7c852836b0d3be95af registry foundation
+package linux 0.2.3 sha256:ae323bd81ab1fd85622be648391e1d5c337015aefcea26d5fc11347dc3585752 registry foundation
+package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
+edge linux texts
 edge sealedlog linux
 edge sealedlog texts
